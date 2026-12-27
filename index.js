@@ -22,7 +22,7 @@
  */
 
 const PLUGIN_ID = "echo-multichannel";
-const PLUGIN_VERSION = "1.4.0";
+const PLUGIN_VERSION = "1.5.0";
 const AUTHOR = Object.freeze({
   name: "KILL-STAR SX",
   github: "github.com/KILLSTARSX",
@@ -37,9 +37,14 @@ const SNAPSHOT_KEY = "hostSnapshot";
 const SAMPLE_RATE = 48000;
 const WAV_HEADER_SIZE = 68;
 const BYTES_PER_SAMPLE = 4;
-const MAX_STREAM_CHUNK = 6 * 1024 * 1024;
+const CHUNK_FRAMES = 32768;
+const MAX_STREAM_CHUNK = 3 * 1024 * 1024;
+const MAX_RESPONSE_CHUNKS = 4;
+const CHUNK_CACHE_LIMIT = 24;
 const STREAM_KEEP = 2;
-const PREFETCH_DELAY_MS = 700;
+const RETIRED_STREAM_KEEP = 4;
+const RETIRED_STREAM_GRACE_MS = 20000;
+const PREFETCH_DELAY_MS = 1800;
 
 const CHANNELS = [
   { id: "FL", label: "前置左", en: "Front Left", role: "front" },
@@ -500,17 +505,24 @@ const trackLoudness = new Map();
 
 /** @type {Map<string, any>} 正在播放/渲染的虚拟 WAV 流 */
 const streams = new Map();
+/** @type {Map<string, any>} 刚退役的流：停止承接新连接，但在宽限期内让已开始的读取正常收尾 */
+const retiredStreams = new Map();
+const retiredStreamTimers = new Map();
 /** @type {Map<string, Promise<any>>} */
 const pendingJobs = new Map();
 /** @type {Map<string, {buffer: AudioBuffer, at: number}>} 解码缓存，避免调音量时重新解码 */
 const decodedCache = new Map();
 const DECODE_CACHE_LIMIT = 2;
+const DECODED_CACHE_BYTES_LIMIT = 320 * 1024 * 1024;
 /** @type {Map<string, Promise<AudioBuffer>>} 同一音源的并发解码合并，预取与正式切歌不重复下载解码 */
 const decodeJobs = new Map();
-/** 压缩源字节缓存：只占原始文件大小，比缓存整首解码 PCM 小得多，供随机播放候选预取。 */
+/** 压缩源字节暂存：只用于预取下一首的下载→解码交接，解码完成后立即释放。 */
 const rawSourceCache = new Map();
-const RAW_CACHE_LIMIT = 8;
-const RAW_CACHE_BYTES_LIMIT = 240 * 1024 * 1024;
+const RAW_CACHE_LIMIT = 2;
+const RAW_CACHE_BYTES_LIMIT = 120 * 1024 * 1024;
+let prefetchAbort = null;
+let streamCancelGeneration = 0;
+let mediaEpoch = 0;
 
 function isActive() {
   return Boolean(state && state.config.enabled && webReady);
@@ -537,7 +549,7 @@ function pruneStreams() {
   const sorted = [...streams.values()].sort((a, b) => a.createdAt - b.createdAt);
   while (sorted.length > STREAM_KEEP) {
     const oldest = sorted.shift();
-    if (oldest) streams.delete(oldest.id);
+    if (oldest) retireStream(oldest);
   }
 }
 
@@ -585,22 +597,58 @@ function failStream(entry, error) {
   for (const waiter of entry.waiters.splice(0)) waiter.reject(entry.error);
 }
 
+function cancelStreamEntry(entry, reason = "cancelled") {
+  if (!entry) return;
+  entry.cancelled = true;
+  if (entry.chunkData) entry.chunkData.clear();
+  entry.data = null;
+  failStream(entry, new Error(reason));
+}
+
+/** 先停止分配新连接，不打断已经开始传输的 HTTP 响应，避免原生播放器重连时把正常切轨误报为 I/O 错误。 */
+function retireStream(entry) {
+  if (!entry || entry.cancelled) return;
+  if (streams.get(entry.id) === entry) streams.delete(entry.id);
+  if (retiredStreams.get(entry.id) === entry) return;
+  entry.retired = true;
+  retiredStreams.set(entry.id, entry);
+  const oldTimer = retiredStreamTimers.get(entry.id);
+  if (oldTimer) clearTimeout(oldTimer);
+  const timer = setTimeout(() => {
+    retiredStreamTimers.delete(entry.id);
+    if (retiredStreams.get(entry.id) === entry) {
+      retiredStreams.delete(entry.id);
+      cancelStreamEntry(entry, "stream retired");
+    }
+  }, RETIRED_STREAM_GRACE_MS);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  retiredStreamTimers.set(entry.id, timer);
+  while (retiredStreams.size > RETIRED_STREAM_KEEP) {
+    const oldestId = retiredStreams.keys().next().value;
+    const oldest = retiredStreams.get(oldestId);
+    retiredStreams.delete(oldestId);
+    const pendingTimer = retiredStreamTimers.get(oldestId);
+    if (pendingTimer) clearTimeout(pendingTimer);
+    retiredStreamTimers.delete(oldestId);
+    cancelStreamEntry(oldest, "stream retired");
+  }
+}
+
 function releaseStreamsExcept(keepUrl) {
-  for (const [id, entry] of streams) {
+  for (const entry of [...streams.values()]) {
     if (keepUrl && entry.url === keepUrl) continue;
-    entry.cancelled = true;
-    entry.data = null;
-    streams.delete(id);
+    retireStream(entry);
   }
 }
 
 function cancelAllStreams() {
-  for (const entry of streams.values()) {
-    entry.cancelled = true;
-    entry.data = null;
-    failStream(entry, new Error("cancelled"));
-  }
+  streamCancelGeneration += 1;
+  for (const timer of retiredStreamTimers.values()) clearTimeout(timer);
+  retiredStreamTimers.clear();
+  for (const entry of streams.values()) cancelStreamEntry(entry);
+  for (const entry of retiredStreams.values()) cancelStreamEntry(entry);
   streams.clear();
+  retiredStreams.clear();
   pendingJobs.clear();
 }
 
@@ -617,15 +665,27 @@ function waitForStream(entry, endByte) {
  * 分块还没渲染到的位置会按需现场渲染（往回拖、跳着拖都能立刻取到真实音频），
  * 只有旧式测试条目才走 readyByte 水位线等待。
  */
+function copyRenderedChunks(out, rendered, firstChunk, start, end, dataStartByte, chunkBytes) {
+  for (let index = 0; index < rendered.length; index += 1) {
+    const buf = rendered[index];
+    if (!buf) continue;
+    const chunkStartByte = dataStartByte + (firstChunk + index) * chunkBytes;
+    const from = Math.max(start, chunkStartByte);
+    const to = Math.min(end, chunkStartByte + buf.length - 1);
+    if (to >= from) out.set(buf.subarray(from - chunkStartByte, to - chunkStartByte + 1), from - start);
+  }
+}
+
 async function readStreamBytes(entry, start, end) {
   if (entry.error) throw entry.error;
+  if (entry.cancelled) throw new Error("stream cancelled");
+  let rendered = null;
   if (typeof entry.renderChunk === "function" && end >= entry.dataStartByte) {
-    const bytesPerFrame = entry.meta.channels * BYTES_PER_SAMPLE;
     const firstChunk = Math.floor(Math.max(0, start - entry.dataStartByte) / entry.chunkBytes);
     const lastChunk = Math.floor(Math.max(0, end - entry.dataStartByte) / entry.chunkBytes);
     const tasks = [];
     for (let index = firstChunk; index <= lastChunk; index += 1) tasks.push(entry.renderChunk(index));
-    await Promise.all(tasks);
+    rendered = await Promise.all(tasks);
   } else {
     await waitForStream(entry, end + 1);
   }
@@ -635,17 +695,9 @@ async function readStreamBytes(entry, start, end) {
     const count = Math.min(end + 1, WAV_HEADER_SIZE) - start;
     out.set(entry.header.subarray(start, start + count), 0);
   }
-  if (end >= entry.dataStartByte && entry.chunkData) {
-    const firstChunk = Math.floor((start - entry.dataStartByte) / entry.chunkBytes);
-    const lastChunk = Math.floor((end - entry.dataStartByte) / entry.chunkBytes);
-    for (let index = firstChunk; index <= lastChunk; index += 1) {
-      const buf = entry.chunkData.get(index);
-      if (!buf) continue;
-      const chunkStartByte = entry.dataStartByte + index * entry.chunkBytes;
-      const from = Math.max(start, chunkStartByte);
-      const to = Math.min(end, chunkStartByte + buf.length - 1);
-      if (to >= from) out.set(buf.subarray(from - chunkStartByte, to - chunkStartByte + 1), from - start);
-    }
+  if (rendered) {
+    const firstChunk = Math.floor(Math.max(0, start - entry.dataStartByte) / entry.chunkBytes);
+    copyRenderedChunks(out, rendered, firstChunk, start, end, entry.dataStartByte, entry.chunkBytes);
   } else if (end >= entry.dataStartByte && entry.data) {
     const from = Math.max(start, entry.dataStartByte);
     const srcStart = from - entry.dataStartByte;
@@ -665,8 +717,8 @@ async function handleStreamRequest(request) {
       body: "Echo Multichannel: stream not found",
     };
   }
-  const entry = streams.get(match[1]);
-  if (!entry) {
+  const entry = streams.get(match[1]) || retiredStreams.get(match[1]);
+  if (!entry || entry.cancelled) {
     return {
       status: 404,
       headers: { "content-type": "text/plain; charset=utf-8" },
@@ -719,7 +771,9 @@ async function handleStreamRequest(request) {
     };
   }
   if (end >= total) end = total - 1;
-  const limit = start + MAX_STREAM_CHUNK - 1;
+  // Several smaller responses keep each renderer callback short; the native reader simply asks for the next Range.
+  const responseBytes = Math.min(MAX_STREAM_CHUNK, (entry.chunkBytes || MAX_STREAM_CHUNK) * MAX_RESPONSE_CHUNKS);
+  const limit = start + responseBytes - 1;
   if (end > limit) end = limit;
   if (end < total - 1) partial = true;
 
@@ -739,10 +793,12 @@ async function handleStreamRequest(request) {
   try {
     body = await readStreamBytes(entry, start, end);
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn("[echo-multichannel] stream read failed:", { id: entry.id, start, end, message });
     return {
       status: 500,
       headers: { "content-type": "text/plain; charset=utf-8" },
-      body: `Echo Multichannel: ${error instanceof Error ? error.message : String(error)}`,
+      body: `Echo Multichannel: ${message}`,
     };
   }
   return {
@@ -787,34 +843,47 @@ function rememberRawSource(url, data) {
   }
 }
 
-async function fetchSourceBytes(url) {
+function abortedError() {
+  const error = new Error("aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+async function fetchSourceBytes(url, options = {}) {
   const target = String(url || "");
+  const signal = options.signal || null;
+  const cache = options.cache !== false;
   if (!target) throw new Error("音源地址为空");
+  if (signal && signal.aborted) throw abortedError();
   const cachedRaw = rawSourceCache.get(target);
   if (cachedRaw) {
     cachedRaw.at = Date.now();
     return cachedRaw.data.slice(0);
   }
   if (target.startsWith("file:")) {
-    const response = await fetch(target);
+    const response = await fetch(target, { signal });
     if (!response.ok) throw new Error(`读取本地音频失败（${response.status}）`);
     const data = await response.arrayBuffer();
-    rememberRawSource(target, data);
+    if (signal && signal.aborted) throw abortedError();
+    if (cache) rememberRawSource(target, data);
     return data;
   }
   if (!/^https?:/i.test(target)) throw new Error("暂不支持该音源协议");
   let lastError = null;
   try {
-    const response = await fetch(target, { cache: "no-store" });
+    const response = await fetch(target, { cache: "no-store", signal });
     if (response.ok) {
       const data = await response.arrayBuffer();
-      rememberRawSource(target, data);
+      if (signal && signal.aborted) throw abortedError();
+      if (cache) rememberRawSource(target, data);
       return data;
     }
     lastError = new Error(`下载音频失败（HTTP ${response.status}）`);
   } catch (error) {
+    if ((signal && signal.aborted) || (error && error.name === "AbortError")) throw error;
     lastError = error;
   }
+  if (signal && signal.aborted) throw abortedError();
   try {
     const response = await ctxRef.net.request({
       url: target,
@@ -824,31 +893,75 @@ async function fetchSourceBytes(url) {
       maxResponseBytes: 0,
       maxRedirects: 8,
     });
+    if (signal && signal.aborted) throw abortedError();
     if (response && response.status >= 200 && response.status < 300 && response.data) {
-      rememberRawSource(target, response.data);
+      if (cache) rememberRawSource(target, response.data);
       return response.data;
     }
     lastError = new Error(`下载音频失败（HTTP ${response ? response.status : "?"}）`);
   } catch (error) {
+    if ((signal && signal.aborted) || (error && error.name === "AbortError")) throw error;
     lastError = error;
   }
   throw lastError instanceof Error ? lastError : new Error("下载音频失败");
 }
 
-/** 解码并缓存音源；调音量重开流时不再重新下载/解码。 */
-async function getDecodedAudio(url) {
+function decodedBufferBytes(buffer) {
+  return buffer ? buffer.length * buffer.numberOfChannels * 4 : 0;
+}
+
+function decodedCacheTotalBytes() {
+  let total = 0;
+  for (const entry of decodedCache.values()) total += decodedBufferBytes(entry.buffer);
+  return total;
+}
+
+function clearMediaCaches() {
+  mediaEpoch += 1;
+  decodedCache.clear();
+  rawSourceCache.clear();
+  decodeJobs.clear();
+}
+
+/** 解码并缓存音源；当前曲目直接下载解码，预取暂存的压缩字节在交接后立即释放。 */
+async function getDecodedAudio(url, options = {}) {
   const cached = decodedCache.get(url);
   if (cached) {
     cached.at = Date.now();
     return cached.buffer;
   }
   const running = decodeJobs.get(url);
-  if (running) return await running;
+  if (running) {
+    try {
+      return await running;
+    } catch (error) {
+      // 正式切到正在预取的曲目时，预取可能刚被取消（下载被 Abort）。正式请求自己重试一次，不能跟着预取失败。
+      if (error && error.name === "AbortError") {
+        await Promise.resolve();
+        return await getDecodedAudio(url, {});
+      }
+      throw error;
+    }
+  }
+  const epoch = mediaEpoch;
   const job = (async () => {
-    const arrayBuffer = await fetchSourceBytes(url);
+    let arrayBuffer;
+    const staged = rawSourceCache.get(url);
+    if (staged) {
+      // 预取已经下载好压缩源：把所有权直接交给解码器，不再复制一份。
+      rawSourceCache.delete(url);
+      arrayBuffer = staged.data;
+    } else {
+      arrayBuffer = await fetchSourceBytes(url, { cache: false, signal: options.signal });
+    }
+    if (options.signal && options.signal.aborted) throw abortedError();
     const buffer = await decodeAudio(arrayBuffer);
+    if ((options.signal && options.signal.aborted) || epoch !== mediaEpoch) throw abortedError();
     decodedCache.set(url, { buffer, at: Date.now() });
-    while (decodedCache.size > DECODE_CACHE_LIMIT) {
+    while (
+      decodedCache.size > DECODE_CACHE_LIMIT ||
+      (decodedCache.size > 1 && decodedCacheTotalBytes() > DECODED_CACHE_BYTES_LIMIT)
+    ) {
       let oldestKey = null;
       let oldestAt = Infinity;
       for (const [key, value] of decodedCache) {
@@ -860,6 +973,8 @@ async function getDecodedAudio(url) {
       if (!oldestKey || oldestKey === url) break;
       decodedCache.delete(oldestKey);
     }
+    // 压缩源只是下载→解码的交接缓冲。保留它会和整首 PCM 重复占几百 MB。
+    rawSourceCache.delete(url);
     return buffer;
   })();
   decodeJobs.set(url, job);
@@ -888,6 +1003,7 @@ function pickNextTrackForPrefetch() {
         const track = playlist[index];
         if (track && String(track.id) !== currentId) return track;
       }
+      // 随机队列还没生成时宿主自己也不知道下一首；宁可这次不预取，也不凭猜测解码一整首无关音乐。
       return null;
     }
     const nextIndex = currentIndex + 1;
@@ -943,68 +1059,91 @@ function pickPrefetchCandidates() {
   }
 }
 
-/** 当前曲目开始播放后，在空闲期预取候选：立即缓存压缩源字节，可确定下一首时再提前按原采样率解码。 */
+function isHostPlaying() {
+  try {
+    return Boolean(ctxRef && ctxRef.stores && ctxRef.stores.player && ctxRef.stores.player.isPlaying);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 只在真正播放时、只预取最可能的下一首。
+ * 旧版一次下载队列里 8 首并解码 2 首，会把渲染器撑到几百 MB，并和当前曲目抢网络 / CPU。
+ */
 async function prefetchNextTrack(generation) {
-  if (generation !== prefetchGeneration || !isActive()) return;
-  const candidates = pickPrefetchCandidates();
-  if (!candidates.length) {
+  if (generation !== prefetchGeneration || !isActive() || !isHostPlaying()) return;
+  const predicted = pickNextTrackForPrefetch();
+  if (!predicted) {
     prefetchInfo = { state: "idle", title: "", url: "", ms: 0 };
     return;
   }
-  const predicted = pickNextTrackForPrefetch();
   const predictedId = String((predicted && predicted.id) || "");
   let predictedUrl = originalUrlForTrack(predicted);
   const startedAt = performance.now();
-  let lastError = null;
-  for (const track of candidates) {
-    if (generation !== prefetchGeneration || !isActive()) return;
-    const trackId = String(track.id || "");
-    let url = originalUrlForTrack(track);
-    if (!url && trackId) {
-      // 新队列里的曲目在真正播放前 audioUrl 还是空的；只做只读解析拿到地址，不切歌、不改播放状态。
-      try {
-        const resolved = await ctxRef.stores.player.resolveAudioUrl(track);
-        if (generation !== prefetchGeneration || !isActive()) return;
-        const candidateUrl = resolved && typeof resolved.url === "string" ? resolved.url : "";
-        if (candidateUrl && !isOwnStreamUrl(candidateUrl) && /^(https?:|file:)/i.test(candidateUrl)) {
-          url = candidateUrl;
-          rememberTrackSource(trackId, candidateUrl);
-          if (trackId === predictedId) predictedUrl = candidateUrl;
-        }
-      } catch (error) {
-        lastError = error;
-      }
-    }
-    if (!url) continue;
-    const title = String(track.title || track.name || "");
-    prefetchInfo = { state: "loading", title, url, ms: Math.round(performance.now() - startedAt), raw: rawSourceCache.size, decoded: Boolean(predictedUrl && decodedCache.has(predictedUrl)) };
+  const title = String(predicted.title || predicted.name || "");
+  const stale = () => generation !== prefetchGeneration || !isActive() || !isHostPlaying();
+  if (!predictedUrl && predictedId) {
+    // 新队列里的曲目在真正播放前 audioUrl 还是空的；只做只读解析拿到地址，不切歌、不改播放状态。
     try {
-      if (!rawSourceCache.has(url)) await fetchSourceBytes(url);
-      if (generation !== prefetchGeneration || !isActive()) return;
-      if (url === predictedUrl) {
-        if (decodedCache.has(url)) decodedCache.get(url).at = Date.now();
-        else await getDecodedAudio(url);
+      const resolved = await ctxRef.stores.player.resolveAudioUrl(predicted);
+      if (stale()) return;
+      const candidateUrl = resolved && typeof resolved.url === "string" ? resolved.url : "";
+      if (candidateUrl && !isOwnStreamUrl(candidateUrl) && /^(https?:|file:)/i.test(candidateUrl)) {
+        predictedUrl = candidateUrl;
+        rememberTrackSource(predictedId, candidateUrl);
       }
     } catch (error) {
-      lastError = error;
-      console.warn("[echo-multichannel] next-track prefetch failed:", error);
+      console.warn("[echo-multichannel] next-track URL prefetch failed:", error);
     }
   }
-  if (generation === prefetchGeneration) {
+  if (!predictedUrl || stale()) return;
+  const controller = new AbortController();
+  prefetchAbort = controller;
+  prefetchInfo = { state: "loading", title, url: predictedUrl, ms: 0, raw: rawSourceCache.size, decoded: decodedCache.has(predictedUrl) };
+  try {
+    if (decodedCache.has(predictedUrl)) {
+      decodedCache.get(predictedUrl).at = Date.now();
+    } else {
+      // 预取与正式切歌共享同一个 decodeJobs Promise；正式请求不会重复下载解码。
+      await getDecodedAudio(predictedUrl, { signal: controller.signal });
+    }
+    if (stale()) return;
     prefetchInfo = {
-      state: lastError && rawSourceCache.size === 0 ? "error" : "ready",
-      title: String((predicted && (predicted.title || predicted.name)) || ""),
+      state: "ready",
+      title,
       url: predictedUrl,
       ms: Math.round(performance.now() - startedAt),
       raw: rawSourceCache.size,
-      decoded: Boolean(predictedUrl && decodedCache.has(predictedUrl)),
+      decoded: decodedCache.has(predictedUrl),
     };
+  } catch (error) {
+    rawSourceCache.delete(predictedUrl);
+    if (error && error.name === "AbortError") return;
+    if (stale()) return;
+    console.warn("[echo-multichannel] next-track prefetch failed:", error);
+    prefetchInfo = { state: "error", title, url: predictedUrl, ms: Math.round(performance.now() - startedAt), raw: rawSourceCache.size, decoded: false };
+  } finally {
+    if (prefetchAbort === controller) prefetchAbort = null;
   }
 }
 
 function scheduleNextTrackPrefetch(delay = PREFETCH_DELAY_MS) {
   clearTimeout(prefetchTimer);
+  prefetchTimer = 0;
   const generation = ++prefetchGeneration;
+  if (prefetchAbort) {
+    try {
+      prefetchAbort.abort();
+    } catch {
+      /* ignore */
+    }
+    prefetchAbort = null;
+  }
+  if (!isActive() || !isHostPlaying()) {
+    prefetchInfo = { state: "idle", title: "", url: "", ms: 0 };
+    return;
+  }
   prefetchInfo = { state: "waiting", title: "", url: "", ms: 0 };
   prefetchTimer = setTimeout(() => {
     prefetchTimer = 0;
@@ -1016,6 +1155,15 @@ function cancelNextTrackPrefetch() {
   clearTimeout(prefetchTimer);
   prefetchTimer = 0;
   prefetchGeneration += 1;
+  if (prefetchAbort) {
+    try {
+      prefetchAbort.abort();
+    } catch {
+      /* ignore */
+    }
+    prefetchAbort = null;
+  }
+  rawSourceCache.clear();
   prefetchInfo = { state: "idle", title: "", url: "", ms: 0 };
 }
 
@@ -1050,6 +1198,7 @@ async function prepareStream(url, track, overrideConfig, options = {}) {
   if (pendingJobs.has(key)) return await pendingJobs.get(key);
 
   const job = (async () => {
+    const lifecycle = streamCancelGeneration;
     const startedAt = performance.now();
     setRuntime({
       status: "decode",
@@ -1060,6 +1209,7 @@ async function prepareStream(url, track, overrideConfig, options = {}) {
       meta: null,
     });
     const audioBuffer = await getDecodedAudio(url);
+    if (lifecycle !== streamCancelGeneration || !state || !state.config.enabled) throw new Error("cancelled");
     // 流始终从第 0 帧开始（WAV 头覆盖整首）。不再后台整首预渲染：
     // 播放器读到哪一块、进度条拖到哪一块，HTTP 读流时才现场生成那一块。
     // 这样切歌只需下载、解码和很小的首块生成，也不会有一整首 PCM 的常驻内存。
@@ -1071,10 +1221,11 @@ async function prepareStream(url, track, overrideConfig, options = {}) {
     const sourceChannels = audioBuffer.numberOfChannels;
     const mixLabel = sourceChannels > 2 ? `正在按 ${sourceChannels} 声道原源直通…` : `正在复制到 ${config.layout}…`;
 
-    const chunkFrames = 32768;
+    const chunkFrames = CHUNK_FRAMES;
     const chunkBytes = chunkFrames * outChannels * BYTES_PER_SAMPLE;
     const chunkCount = Math.max(1, Math.ceil(frames / chunkFrames));
-    const chunkReady = new Uint8Array(chunkCount);
+    const renderedOnce = new Uint8Array(chunkCount);
+    /** 有界 LRU：只保留最近读过的分块，长期播放不会把整首多声道 PCM 越攒越大。 */
     const chunkData = new Map();
     const chunkJobs = new Map();
     let renderedFrames = 0;
@@ -1087,7 +1238,6 @@ async function prepareStream(url, track, overrideConfig, options = {}) {
     entry.chunkFrames = chunkFrames;
     entry.chunkBytes = chunkBytes;
     entry.chunkCount = chunkCount;
-    entry.chunkReady = chunkReady;
     entry.chunkData = chunkData;
     entry.meta = {
       channels: outChannels,
@@ -1110,32 +1260,67 @@ async function prepareStream(url, track, overrideConfig, options = {}) {
       dirty: false,
     });
 
+    const rememberRenderedChunk = (index, bytes) => {
+      chunkData.delete(index);
+      chunkData.set(index, bytes);
+      while (chunkData.size > CHUNK_CACHE_LIMIT) {
+        const oldest = chunkData.keys().next().value;
+        if (oldest === index) break;
+        chunkData.delete(oldest);
+      }
+    };
+    // 返回分块本身，HTTP 响应直接引用已完成的缓冲；即使随后 LRU 回收了旧分块，当前读取也不会拿到空洞。
     const renderChunk = (index) => {
-      if (index < 0 || index >= chunkCount) return Promise.resolve();
-      if (chunkReady[index]) return Promise.resolve();
+      if (index < 0 || index >= chunkCount) return Promise.resolve(null);
+      const cached = chunkData.get(index);
+      if (cached) {
+        chunkData.delete(index);
+        chunkData.set(index, cached);
+        return Promise.resolve(cached);
+      }
       if (chunkJobs.has(index)) return chunkJobs.get(index);
       const task = (async () => {
-        if (entry.cancelled) throw new Error("cancelled");
         const from = index * chunkFrames;
         const to = Math.min(frames, from + chunkFrames);
-        const bytes = new Uint8Array((to - from) * outChannels * BYTES_PER_SAMPLE);
-        await renderMultichannelPcm(audioBuffer, config, {
-          startFrame: from,
-          endFrame: to,
-          output: bytes,
-          outputBaseFrame: from,
-          shouldStop: () => Boolean(entry.cancelled),
-        });
-        chunkData.set(index, bytes);
-        chunkReady[index] = 1;
-        renderedFrames += to - from;
-        if (state && state.runtime.streamKey === key) {
-          const pct = Math.round((renderedFrames / frames) * 100);
-          setRuntime({ progress: pct, message: pct >= 100 ? `${config.layout} 实时复制已就绪` : `${mixLabel} ${pct}%` });
+        let bytes = null;
+        let lastError = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (entry.cancelled) throw new Error("cancelled");
+          try {
+            bytes = new Uint8Array((to - from) * outChannels * BYTES_PER_SAMPLE);
+            await renderMultichannelPcm(audioBuffer, config, {
+              startFrame: from,
+              endFrame: to,
+              output: bytes,
+              outputBaseFrame: from,
+              shouldStop: () => Boolean(entry.cancelled),
+            });
+            break;
+          } catch (error) {
+            lastError = error;
+            bytes = null;
+            if (entry.cancelled || attempt === 1) throw error;
+            // 给界面与音频线程一个空隙后重试一次，瞬时错误不直接变成宿主 FFmpeg 的 I/O 失败。
+            await sleep(0);
+          }
         }
+        if (!bytes) throw lastError || new Error("empty audio chunk");
+        if (entry.cancelled) throw new Error("cancelled");
+        rememberRenderedChunk(index, bytes);
+        if (!renderedOnce[index]) {
+          renderedOnce[index] = 1;
+          renderedFrames += to - from;
+          if (state && state.runtime.streamKey === key) {
+            const pct = Math.round((renderedFrames / frames) * 100);
+            setRuntime({ progress: pct, message: pct >= 100 ? `${config.layout} 实时复制已就绪` : `${mixLabel} ${pct}%` });
+          }
+        }
+        return bytes;
       })();
       chunkJobs.set(index, task);
-      task.catch(() => {}).then(() => chunkJobs.delete(index));
+      task.catch(() => {}).then(() => {
+        if (chunkJobs.get(index) === task) chunkJobs.delete(index);
+      });
       return task;
     };
     entry.renderChunk = renderChunk;
@@ -1149,12 +1334,14 @@ async function prepareStream(url, track, overrideConfig, options = {}) {
   try {
     return await job;
   } catch (error) {
-    setRuntime({
-      status: "error",
-      progress: 0,
-      message: `多声道处理失败，已回退立体声：${error instanceof Error ? error.message : String(error)}`,
-      error: error instanceof Error ? error.message : String(error),
-    });
+    if (!(error instanceof Error && error.message === "cancelled")) {
+      setRuntime({
+        status: "error",
+        progress: 0,
+        message: `多声道处理失败，已回退立体声：${error instanceof Error ? error.message : String(error)}`,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     throw error;
   } finally {
     pendingJobs.delete(key);
@@ -2638,10 +2825,21 @@ export async function activate(ctx) {
 
   try {
     unsubscribers.push(ctx.events.onTrackChange((track) => {
+      cancelNextTrackPrefetch();
       if (state) state.runtime.trackTitle = (track && (track.title || track.name)) || "";
     }));
   } catch (error) {
     console.warn("[echo-multichannel] subscribe track change failed:", error);
+  }
+
+  try {
+    unsubscribers.push(ctx.events.onPlaybackStateChange((status) => {
+      if (!state || !state.config.enabled) return;
+      if (status === "playing") scheduleNextTrackPrefetch();
+      else if (status === "paused" || status === "error" || status === "loading" || status === "ended") cancelNextTrackPrefetch();
+    }));
+  } catch (error) {
+    console.warn("[echo-multichannel] subscribe playback state failed:", error);
   }
 
   if (state.config.enabled) {
@@ -2750,8 +2948,8 @@ export async function deactivate() {
       try { styleDispose(); } catch { /* ignore */ }
       styleDispose = null;
     }
-    streams.clear();
-    pendingJobs.clear();
+    cancelAllStreams();
+    clearMediaCaches();
     if (window.__echoMultichannel === debugApi) delete window.__echoMultichannel;
     debugApi = null;
     state = null;
