@@ -1,0 +1,17 @@
+{
+  "id": "echo-multichannel",
+  "name": "Echo 多声道输出",
+  "version": "1.4.0",
+  "description": "支持 2.0 / 2.1 / 4.0 / 4.1 / 5.1 / 7.1 多声道输出；5.1 / 7.1 为双声道音乐生成可关闭的虚拟中置，带 100 Hz 虚拟低音与逐声道音量控制。",
+  "author": "KILL-STAR SX",
+  "icon": "icon.svg",
+  "main": "index.js",
+  "capabilities": {
+    "audioSource": true,
+    "unrestrictedNetwork": true,
+    "webServer": true
+  },
+  "requires": {
+    "echoMusicVersion": ">=2.3.0"
+  }
+}

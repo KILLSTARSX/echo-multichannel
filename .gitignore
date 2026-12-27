@@ -1,0 +1,8 @@
+# Local development backups and machine-specific tuning notes
+backups/
+tuning/
+node_modules/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

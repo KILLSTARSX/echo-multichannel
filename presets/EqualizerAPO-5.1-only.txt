@@ -1,0 +1,17 @@
+# Equalizer APO 1.4.2 preset for EchoMusic multichannel output
+#
+# Scope:
+#   Process only 6-channel (5.1) application streams.
+#   Audio with any other channel count bypasses this preset completely.
+#   Put this file in the Equalizer APO config folder and select it for the
+#   output device. Keep the device's speaker configuration at 5.1.
+#
+# Gain:
+#   Unity (0 dB) on every channel. No Copy, bass boost, EQ or dynamics.
+#   FL/FR, FC, LFE and surround channels are passed through unchanged.
+#   Peak gain in the Equalizer APO Editor is therefore 0.0 dB.
+
+Stage: pre-mix
+If: inputChannelCount == 6
+    Preamp: 0 dB
+EndIf:
